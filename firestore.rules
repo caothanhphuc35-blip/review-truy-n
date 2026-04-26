@@ -1,0 +1,139 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- PRIMITIVES ---
+    function isSignedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    // --- VALIDATORS ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+             data.uid is string && data.uid.size() <= 128 && data.uid == request.auth.uid &&
+             data.email is string && data.email.size() <= 256 &&
+             data.createdAt is number &&
+             data.get('displayName', '') is string && data.get('displayName', '').size() <= 100 &&
+             data.get('photoURL', '') is string && data.get('photoURL', '').size() <= 1024;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['title', 'storyName', 'content', 'rating', 'authorId', 'authorName', 'createdAt', 'updatedAt']) &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+             data.storyName is string && data.storyName.size() > 0 && data.storyName.size() <= 200 &&
+             data.content is string && data.content.size() > 0 && data.content.size() <= 10000 &&
+             data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+             data.authorId is string && data.authorId.size() <= 128 && data.authorId == request.auth.uid &&
+             data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 100 &&
+             data.get('authorPhoto', '') is string && data.get('authorPhoto', '').size() <= 1024 &&
+             data.createdAt is number &&
+             data.updatedAt is number;
+    }
+
+    function isValidComment(data, reviewId) {
+      return data.keys().hasAll(['reviewId', 'content', 'authorId', 'authorName', 'createdAt']) &&
+             data.reviewId == reviewId &&
+             data.content is string && data.content.size() > 0 && data.content.size() <= 2000 &&
+             data.authorId is string && data.authorId.size() <= 128 && data.authorId == request.auth.uid &&
+             data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 100 &&
+             data.get('authorPhoto', '') is string && data.get('authorPhoto', '').size() <= 1024 &&
+             data.createdAt is number;
+    }
+
+    function isValidLike(data) {
+      return data.keys().hasAll(['createdAt']) && data.createdAt is number;
+    }
+
+    // --- RULES ---
+    
+    match /users/{userId} {
+      allow get: if isValidId(userId) && userId == request.auth.uid; // PII isolated, only owner can read their email
+      allow create: if isSignedIn() && 
+                    isValidId(userId) && 
+                    userId == request.auth.uid &&
+                    isValidUser(incoming()) && incoming().keys().size() <= 5 &&
+                    incoming().createdAt == request.time.toMillis();
+      allow update: if isSignedIn() && 
+                    isValidId(userId) && 
+                    userId == request.auth.uid && 
+                    isValidUser(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']) &&
+                    incoming().uid == existing().uid &&
+                    incoming().email == existing().email &&
+                    incoming().createdAt == existing().createdAt;
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if true; // public forum, allow list. No PII.
+      
+      allow create: if isSignedIn() && 
+                    isValidId(reviewId) &&
+                    isValidReview(incoming()) && incoming().keys().size() <= 9 &&
+                    incoming().createdAt == request.time.toMillis() &&
+                    incoming().updatedAt == request.time.toMillis() &&
+                    exists(/databases/$(database)/documents/users/$(request.auth.uid));
+                    
+      allow update: if isSignedIn() && 
+                    isValidId(reviewId) && 
+                    existing().authorId == request.auth.uid &&
+                    isValidReview(incoming()) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['title', 'storyName', 'content', 'rating', 'updatedAt']) &&
+                    incoming().updatedAt == request.time.toMillis() &&
+                    incoming().authorId == existing().authorId &&
+                    incoming().authorName == existing().authorName &&
+                    incoming().createdAt == existing().createdAt;
+                    
+      allow delete: if isSignedIn() && 
+                    isValidId(reviewId) && 
+                    existing().authorId == request.auth.uid;
+    }
+
+    match /reviews/{reviewId}/comments/{commentId} {
+      allow get: if isValidId(reviewId) && isValidId(commentId);
+      allow list: if isValidId(reviewId) && resource.data.reviewId == reviewId;
+      
+      allow create: if isSignedIn() &&
+                    isValidId(reviewId) && isValidId(commentId) &&
+                    isValidComment(incoming(), reviewId) && incoming().keys().size() <= 6 &&
+                    incoming().createdAt == request.time.toMillis() &&
+                    exists(/databases/$(database)/documents/reviews/$(reviewId)) &&
+                    exists(/databases/$(database)/documents/users/$(request.auth.uid));
+                    
+      allow update: if isSignedIn() &&
+                    isValidId(reviewId) && isValidId(commentId) &&
+                    existing().authorId == request.auth.uid &&
+                    isValidComment(incoming(), reviewId) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['content']) &&
+                    incoming().authorId == existing().authorId &&
+                    incoming().authorName == existing().authorName &&
+                    incoming().reviewId == existing().reviewId &&
+                    incoming().createdAt == existing().createdAt;
+                    
+      allow delete: if isSignedIn() &&
+                    isValidId(reviewId) && isValidId(commentId) &&
+                    existing().authorId == request.auth.uid;
+    }
+
+    match /reviews/{reviewId}/likes/{userId} {
+      allow get: if isValidId(reviewId) && isValidId(userId);
+      allow list: if isValidId(reviewId);
+      
+      allow create: if isSignedIn() &&
+                    isValidId(reviewId) && isValidId(userId) &&
+                    userId == request.auth.uid &&
+                    isValidLike(incoming()) && incoming().keys().size() == 1 &&
+                    incoming().createdAt == request.time.toMillis() &&
+                    exists(/databases/$(database)/documents/reviews/$(reviewId));
+                    
+      allow delete: if isSignedIn() &&
+                    isValidId(reviewId) && isValidId(userId) &&
+                    userId == request.auth.uid;
+    }
+  }
+}
